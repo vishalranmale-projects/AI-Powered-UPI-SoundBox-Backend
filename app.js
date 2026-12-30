@@ -1,11 +1,123 @@
 const express = require("express");
 const multer = require("multer");
 const cors = require("cors");
+const crypto = require("crypto");
 require("dotenv").config();
 
 const app = express();
 
 app.use(cors());
+
+// ==========================================
+// RAZORPAY WEBHOOK
+// IMPORTANT: Register BEFORE express.json()
+// ==========================================
+
+app.post(
+  "/api/payment/webhook",
+  express.raw({ type: "application/json" }),
+  (req, res) => {
+    try {
+      const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+      const receivedSignature = req.headers["x-razorpay-signature"];
+
+      if (!webhookSecret) {
+        console.error("RAZORPAY_WEBHOOK_SECRET is not configured");
+
+        return res.status(500).json({
+          success: false,
+          message: "Webhook secret is not configured",
+        });
+      }
+
+      if (!receivedSignature || !Buffer.isBuffer(req.body)) {
+        return res.status(400).json({
+          success: false,
+          message: "Missing webhook signature or raw request body",
+        });
+      }
+
+      const expectedSignature = crypto
+        .createHmac("sha256", webhookSecret)
+        .update(req.body)
+        .digest("hex");
+
+      if (!/^[a-f0-9]{64}$/i.test(receivedSignature)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid webhook signature",
+        });
+      }
+
+      const receivedBuffer = Buffer.from(receivedSignature, "hex");
+      const expectedBuffer = Buffer.from(expectedSignature, "hex");
+
+      if (
+        receivedBuffer.length !== expectedBuffer.length ||
+        !crypto.timingSafeEqual(receivedBuffer, expectedBuffer)
+      ) {
+        console.error("Razorpay webhook signature verification failed");
+
+        return res.status(400).json({
+          success: false,
+          message: "Invalid webhook signature",
+        });
+      }
+
+      const event = JSON.parse(req.body.toString("utf8"));
+
+      console.log("Razorpay Webhook Event:", event.event);
+
+      // ==========================================
+      // QR CODE PAYMENT SUCCESS
+      // ==========================================
+
+      if (event.event === "qr_code.credited") {
+        const payment = event.payload?.payment?.entity;
+        const qrCode = event.payload?.qr_code?.entity;
+
+        if (!payment || !qrCode) {
+          console.error("QR credited event is missing payment or QR details");
+
+          return res.status(200).json({
+            success: true,
+            message: "Webhook received; payment details were incomplete",
+          });
+        }
+
+        console.log("==================================");
+        console.log("QR PAYMENT RECEIVED");
+        console.log("Payment ID:", payment.id);
+        console.log("QR ID:", qrCode.id);
+        console.log("Payment Status:", payment.status);
+        console.log("Amount (rupees):", Number(payment.amount) / 100);
+        console.log("==================================");
+
+        // ESP32 notification will be added
+        // in the next implementation step.
+      } else {
+        console.log("Webhook event acknowledged:", event.event);
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Webhook received successfully",
+      });
+    } catch (error) {
+      console.error("Razorpay Webhook Error:", error.message);
+
+      return res.status(400).json({
+        success: false,
+        message: "Webhook processing failed",
+      });
+    }
+  },
+);
+
+// ==========================================
+// JSON MIDDLEWARE
+// ==========================================
+
 app.use(express.json({ limit: "5mb" }));
 
 const PORT = process.env.PORT || 3000;
@@ -15,6 +127,7 @@ const PORT = process.env.PORT || 3000;
 // ==========================================
 
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
+
 const GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 
 const CHAT_MODEL = process.env.GROQ_CHAT_MODEL || "openai/gpt-oss-20b";
@@ -30,11 +143,15 @@ const TTS_VOICE = process.env.GROQ_TTS_VOICE || "autumn";
 // ==========================================
 
 const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID;
+
 const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET;
 
 const RAZORPAY_BASE_URL = "https://api.razorpay.com/v1";
 
-// Check API credentials
+// ==========================================
+// CHECK API CREDENTIALS
+// ==========================================
+
 if (!GROQ_API_KEY) {
   console.error("ERROR: GROQ_API_KEY is missing in .env");
   process.exit(1);
@@ -53,6 +170,7 @@ const storage = multer.memoryStorage();
 
 const upload = multer({
   storage: storage,
+
   limits: {
     fileSize: 20 * 1024 * 1024,
   },
@@ -91,20 +209,24 @@ async function razorpayRequest(endpoint, body) {
   ).toString("base64");
 
   console.log("Razorpay Request:", endpoint);
+
   console.log("Request Body:", body);
 
   const response = await fetch(`${RAZORPAY_BASE_URL}${endpoint}`, {
     method: "POST",
+
     headers: {
       Authorization: `Basic ${auth}`,
       "Content-Type": "application/json",
     },
+
     body: JSON.stringify(body),
   });
 
   const responseText = await response.text();
 
   console.log("Razorpay HTTP Status:", response.status);
+
   console.log("Razorpay Raw Response:", responseText);
 
   let result;
@@ -112,7 +234,9 @@ async function razorpayRequest(endpoint, body) {
   try {
     result = JSON.parse(responseText);
   } catch {
-    result = { message: responseText };
+    result = {
+      message: responseText,
+    };
   }
 
   if (!response.ok) {
@@ -140,6 +264,7 @@ async function speechToText(audioFile) {
   formData.append("file", audioBlob, audioFile.originalname || "recording.wav");
 
   formData.append("model", STT_MODEL);
+
   formData.append("response_format", "json");
 
   const response = await groqRequest("/audio/transcriptions", {
@@ -188,6 +313,7 @@ async function generateAIResponse(question) {
       ],
 
       temperature: 0.5,
+
       max_completion_tokens: 180,
     }),
   });
@@ -211,8 +337,11 @@ async function textToSpeech(text) {
 
     body: JSON.stringify({
       model: TTS_MODEL,
+
       voice: TTS_VOICE,
+
       input: text.substring(0, 200),
+
       response_format: "wav",
     }),
   });
@@ -293,6 +422,7 @@ app.post("/api/payment/dynamic-qr", async (req, res) => {
     const { amount } = req.body;
 
     // Validate amount
+
     if (
       amount === undefined ||
       amount === null ||
@@ -302,6 +432,7 @@ app.post("/api/payment/dynamic-qr", async (req, res) => {
     ) {
       return res.status(400).json({
         success: false,
+
         message: "Please provide a valid payment amount",
       });
     }
@@ -309,19 +440,23 @@ app.post("/api/payment/dynamic-qr", async (req, res) => {
     const numericAmount = Number(amount);
 
     // Allow maximum two decimal places
+
     if (Math.round(numericAmount * 100) !== numericAmount * 100) {
       return res.status(400).json({
         success: false,
+
         message: "Amount cannot have more than two decimal places",
       });
     }
 
     // Convert rupees into paise
+
     const amountInPaise = Math.round(numericAmount * 100);
 
     if (!Number.isSafeInteger(amountInPaise) || amountInPaise <= 0) {
       return res.status(400).json({
         success: false,
+
         message: "Invalid payment amount",
       });
     }
@@ -423,6 +558,7 @@ app.post("/api/assistant/text", async (req, res) => {
     if (!question || typeof question !== "string" || !question.trim()) {
       return res.status(400).json({
         success: false,
+
         message: "Please provide a question",
       });
     }
@@ -462,6 +598,7 @@ app.post(
       if (!req.file) {
         return res.status(400).json({
           success: false,
+
           message: "Audio file is required",
         });
       }
@@ -498,6 +635,7 @@ app.post("/api/assistant/tts", async (req, res) => {
     if (!text || typeof text !== "string" || !text.trim()) {
       return res.status(400).json({
         success: false,
+
         message: "Text is required",
       });
     }
@@ -539,6 +677,7 @@ app.post(
       if (!req.file) {
         return res.status(400).json({
           success: false,
+
           message: "Audio file is required",
         });
       }
@@ -552,6 +691,7 @@ app.post(
       if (!question || !question.trim()) {
         return res.status(400).json({
           success: false,
+
           message: "No speech detected in audio",
         });
       }
