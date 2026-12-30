@@ -2,9 +2,39 @@ const express = require("express");
 const multer = require("multer");
 const cors = require("cors");
 const crypto = require("crypto");
+const WebSocket = require("ws");
+const http = require("http");
 require("dotenv").config();
 
 const app = express();
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ server });
+wss.on("connection", (ws) => {
+  console.log("ESP32 WebSocket client connected!");
+
+  // Send connection confirmation to ESP32
+  ws.send(
+    JSON.stringify({
+      event: "connected",
+      message: "WebSocket connection established successfully",
+    }),
+  );
+
+  // Receive messages from ESP32
+  ws.on("message", (message) => {
+    console.log("Message from ESP32:", message.toString());
+  });
+
+  // Detect disconnection
+  ws.on("close", () => {
+    console.log("ESP32 WebSocket client disconnected!");
+  });
+
+  // Handle errors
+  ws.on("error", (error) => {
+    console.error("WebSocket error:", error.message);
+  });
+});
 
 app.use(cors());
 
@@ -93,8 +123,32 @@ app.post(
         console.log("Amount (rupees):", Number(payment.amount) / 100);
         console.log("==================================");
 
-        // ESP32 notification will be added
-        // in the next implementation step.
+        // Send successful payment notification to ESP32
+        if (payment.status === "captured") {
+          const paymentData = {
+            event: "payment_success",
+            paymentId: payment.id,
+            qrId: qrCode.id,
+            amount: Number(payment.amount) / 100,
+            currency: payment.currency || "INR",
+          };
+
+          const message = JSON.stringify(paymentData);
+
+          let sentCount = 0;
+
+          wss.clients.forEach((client) => {
+            if (client.readyState === WebSocket.OPEN) {
+              client.send(message);
+              sentCount++;
+            }
+          });
+
+          console.log("Payment notification sent to ESP32!");
+          console.log("Connected WebSocket clients:", sentCount);
+        } else {
+          console.log("Payment not captured. Notification skipped.");
+        }
       } else {
         console.log("Webhook event acknowledged:", event.event);
       }
@@ -757,7 +811,7 @@ app.use((req, res) => {
 // START SERVER
 // ==========================================
 
-app.listen(PORT, "0.0.0.0", () => {
+server.listen(PORT, "0.0.0.0", () => {
   console.log("----------------------------------");
 
   console.log("ESP32 AI BUSINESS ASSISTANT BACKEND");
